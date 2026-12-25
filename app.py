@@ -64,6 +64,9 @@ SPIN_OFF = re.compile(
     r"\bmix(?:es)?\b|\bvarious\b", re.IGNORECASE)
 SINGLE = re.compile(r"-\s*(?:single|ep)\s*$", re.IGNORECASE)
 pending = set() # lookups that run now
+NO_INFO = {"", "not provided"}  # titles that a phone sends when it has no track information
+HEAD_START = 0.4  # seconds that the first iTunes search runs alone. iTunes limits the request rate.
+GRACE = 1.0       # seconds to wait for a better source after one source finds art
 broken = {}     # source name -> (failures in a row, skip until). A failing source rests.
 mb_lock = asyncio.Lock()
 mb_last = 0.0   # time of the last MusicBrainz search
@@ -431,6 +434,50 @@ async def guarded(name, find, artist, title):
     return meta
 
 
+async def search_itunes(q, key):
+    """Return (data, failed) for one iTunes search."""
+    try:
+        res = await itunes(q)
+        rows = res.get("results", [])
+        print(q, [(r.get("artistName"), r.get("trackName")) for r in rows[:5]], flush=True)
+        return best_match(rows, *key, hints.get(key, "")), False
+    except Exception as e:
+        print(f"itunes query failed ({q!r}): {e}", flush=True)
+        return {}, True
+
+
+async def search_fallback(name, find, key):
+    meta = await guarded(name, find, *key)
+    print(f"fallback {name}: {meta.get('album')!r} {meta.get('art')}", flush=True)
+    return meta, False
+
+
+async def first_art(tasks):
+    """Return the data from the first task in the list that finds art.
+
+    The tasks run at the same time. After one task finds art, the tasks before
+    it in the list get GRACE seconds more, because they are better sources.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = None
+    while True:
+        for t in tasks:
+            if not t.done():
+                break                 # a better source can still answer
+            if t.result()[0].get("art"):
+                return t.result()[0]
+        else:
+            return {}
+        hit = next((t for t in tasks if t.done() and t.result()[0].get("art")), None)
+        if hit and deadline is None:
+            deadline = loop.time() + GRACE
+        left = None if deadline is None else deadline - loop.time()
+        if left is not None and left <= 0:
+            return hit.result()[0]
+        await asyncio.wait([t for t in tasks if not t.done()], timeout=left,
+                           return_when=asyncio.FIRST_COMPLETED)
+
+
 async def lookup(key):
     artist, title = key
     c_artist, c_title = clean_artist(artist), clean_title(title)
@@ -446,43 +493,30 @@ async def lookup(key):
     q3 = sanitize_query(c_title)
     # Raw search is the final form, preserving punctuation and credits.
     q4 = f"{artist} {title}".strip()
+    queries = [q for q in dict.fromkeys((q1, q2, q3, q4)) if q]
 
-    queries = []
-    for q in (q1, q2, q3, q4):
-        if q and q not in queries:
-            queries.append(q)
+    # The first iTunes search finds most songs. If it has no art, or is slow,
+    # all the other searches start together. The list is in order of preference.
+    apple = [asyncio.create_task(search_itunes(queries[0], key))]
+    tasks = list(apple)
+    try:
+        await asyncio.wait(apple, timeout=HEAD_START)
+        if not (apple[0].done() and apple[0].result()[0].get("art")):
+            apple += [asyncio.create_task(search_itunes(q, key)) for q in queries[1:]]
+            tasks = apple + [asyncio.create_task(search_fallback(name, find, key))
+                             for name, find in FALLBACKS]
+        found = await first_art(tasks)
+        errors = any(t.done() and t.result()[1] for t in apple)
+    finally:
+        for t in tasks:
+            t.cancel()
 
-    meta = {}
-    errors = 0
-    for q in queries:
-        try:
-            res = await itunes(q)
-            print(q, [(r.get("artistName"), r.get("trackName")) for r in res.get("results", [])[:5]], flush=True)
-        except Exception as e:
-            errors += 1
-            print(f"itunes query failed ({q!r}): {e}", flush=True)
-            continue
-        meta = best_match(res.get("results", []), artist, title, hints.get(key, ""))
-        if meta.get("art"):
-            break
-
-    found = dict(duration=0, album="", art="", art_small="")
-    found.update(meta)
-    if not found["art"]:
-        for name, find in FALLBACKS:
-            extra = await guarded(name, find, artist, title)
-            print(f"fallback {name}: {extra.get('album')!r} {extra.get('art')}", flush=True)
-            if extra.get("art"):
-                found.update(art=extra["art"], art_small=extra["art_small"])
-                found["album"] = found["album"] or extra.get("album", "")
-                break
-            if errors and not any(found.values()):
-                pending.discard(key)
-                return
-    if len(lookups) > 200:
-        lookups.pop(next(iter(lookups)))
-    lookups[key] = found if any(found.values()) else {}
     pending.discard(key)
+    # Do not store "not found" when iTunes failed: the next track signal tries again
+    if found or not errors:
+        if len(lookups) > 200:
+            lookups.pop(next(iter(lookups)))
+        lookups[key] = found
     render()
 
 
@@ -500,7 +534,8 @@ async def safe_lookup(key):
 
 def want_lookup(key):
     # Allow lookup if at least the title exists (even if artist was omitted)
-    if key[1] and key not in lookups and key not in pending:
+    # and is not the text that a phone sends when it has no track information.
+    if key[1] not in NO_INFO and key not in lookups and key not in pending:
         pending.add(key)
         asyncio.create_task(safe_lookup(key))
 
