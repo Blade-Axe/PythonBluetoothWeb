@@ -102,9 +102,9 @@ def player(props):
             artist, title = parts[0].strip(), parts[1].strip()
 
         out.update(title=title, artist=artist, album=t.get("Album", ""),
-                   duration=valid(t.get("Duration", 0)), position=0)
-    if "Position" in p:
-        out["position"] = p["Position"] if p["Position"] < MAX_MS else 0
+                   duration=valid(t.get("Duration", 0)))
+    if "Position" in p and p["Position"] < MAX_MS:  # a bigger value means "unknown"
+        out["position"] = p["Position"]
     return out
 
 
@@ -512,7 +512,15 @@ def device_of(path):
     return m.group(1) if m else None
 
 
-def render():
+def live_position(f):
+    """Position now. BlueZ sends no updates during a song, so add the time that has passed."""
+    pos = f.get("position", 0)
+    if f.get("status") == "playing":
+        pos += int((time.monotonic() - f["at"]) * 1000)
+    return pos
+
+
+def refresh():
     new = dict(IDLE, name=adapter)
     if devs:
         dev = device_of(active)
@@ -521,7 +529,8 @@ def render():
         new.update(connected=True, device=devs[dev])
         if active in players and device_of(active) == dev:
             f = players[active]
-            new.update({k: v for k, v in f.items() if k != "stale"})
+            new.update({k: v for k, v in f.items() if k not in ("stale", "at")})
+            new["position"] = live_position(f)
             key = track_key(f)
             meta = lookups.get(key, {})
             new["art_done"] = key not in pending  # False while the lookup runs
@@ -532,12 +541,20 @@ def render():
             new.update(art=meta.get("art", ""), art_small=meta.get("art_small", ""))
     state.clear()
     state.update(new)
+
+
+def render():
+    refresh()
     push()
 
 
 def update_player(path, props):
     f = players.setdefault(path, {})
-    f.update(player(props))
+    old_key = track_key(f)
+    # Save the live position before the status changes: a pause stops the count here
+    f["position"], f["at"] = live_position(f), time.monotonic()
+    new = player(props)
+    f.update(new)
     if "Track" in props:
         key = track_key(f)
         h = hist.setdefault(path, dict(key=None, cur=0, prev=0))
@@ -546,6 +563,10 @@ def update_player(path, props):
         h["cur"] = f["duration"]
         # The same duration to the millisecond as the song before: BlueZ kept the old value
         f["stale"] = bool(f["duration"]) and f["duration"] == h["prev"]
+        # BlueZ can send Track again for the same song. Go to 0 only for a new song or a repeat.
+        ended = not f["stale"] and 0 < f["duration"] <= f["position"]
+        if "position" not in new and (key != old_key or ended):
+            f["position"] = 0
         hints[key] = f.get("album", "")
         want_lookup(key)
 
@@ -655,6 +676,7 @@ async def events(request):
     await resp.prepare(request)
     q = asyncio.Queue()
     clients.add(q)
+    refresh()  # a page that loads now needs the position now
     q.put_nowait(("state", json.dumps(state)))
     try:
         while True:
