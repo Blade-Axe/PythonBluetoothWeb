@@ -6,6 +6,8 @@ Two triggers. Both work for any device. No address is stored in this file.
    started the connection. Some devices (many Android phones) get no audio then.
    The fix: block the device, unblock it, then connect from the Pi.
    This runs once for each connection (COOLDOWN).
+   The onboard chip of the Pi needed this for all devices. For the USB adapter it is
+   off by default. To turn it on, put BOUNCE_ALL=1 in /etc/default/bt-a2dp-fix.
 2. FAILURE: WirePlumber logs "Acquire ... NotAuthorized". The audio stream failed.
    The same fix runs again. At most MAX_TRIES times in WINDOW seconds.
 A device that had a failure is also stored in STATE_FILE. This is the "learned" list.
@@ -16,12 +18,14 @@ import re
 import subprocess
 import time
 
-BOUNCE_ALL = True  # True: EARLY trigger for every device that starts the connection.
-                   # False: EARLY trigger only for devices on the learned list.
+# True: EARLY trigger for every device that starts the connection.
+# False: EARLY trigger only for devices on the learned list.
+BOUNCE_ALL = os.environ.get("BOUNCE_ALL", "0") == "1"
 MAX_TRIES = 3      # FAILURE reconnects for one device in one window
 WINDOW = 120       # seconds before the try counter resets
 COOLDOWN = 90      # seconds after a reconnect with no EARLY trigger
-STATE_FILE = os.environ.get("BT_FIX_STATE", "/var/lib/bt-a2dp-fix/known.json")
+# known.json has the failures of the onboard chip. Do not use it for the USB adapter.
+STATE_FILE = os.environ.get("BT_FIX_STATE", "/var/lib/bt-a2dp-fix/known-usb.json")
 
 MAC = r"([0-9A-F]{2}(?:_[0-9A-F]{2}){5})"
 FAILED = re.compile(
