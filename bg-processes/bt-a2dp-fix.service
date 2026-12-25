@@ -4,6 +4,7 @@ After=bluetooth.service
 Requires=bluetooth.service
 
 [Service]
+EnvironmentFile=-/etc/default/bt-a2dp-fix
 ExecStart=/usr/bin/python3 -u /usr/local/bin/bt-a2dp-fix.py
 Restart=always
 RestartSec=3

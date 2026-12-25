@@ -5,7 +5,7 @@ This is a "simple" project that captures song info from incoming bluez and bluet
 ## Requirements:
 - A RaspberryPi running desktop RaspberryPiOS Trixie
 - An internet connection
-- A Bluetooth connection (using bluez)
+- A Bluetooth connection (using bluez). An ASUS USB-BT500 USB adapter is recommended, because the onboard chip is not reliable
 - a discogs personal access token
 
 ## Setup:
@@ -22,9 +22,11 @@ This is a "simple" project that captures song info from incoming bluez and bluet
 - sudo cp bt-a2dp-fix.py /usr/local/bin/
 - same for the service
 - sudo cp bt-a2dp-fix.service /etc/systemd/system/
-- this will fix the bluetooth connectivity issues
+- sudo systemctl enable bt-a2dp-fix
+- this reconnects a phone when its audio stream fails
 - put main.conf in /etc/bluetooth/main.conf
 - sudo systemctl restart bluetooth
+- sudo cp bt-adapter-setup.py /usr/local/bin/
 - same for /etc/systemd/system/bt-agent.service
 - sudo systemctl enable --now bt-agent
 - check what id the hdmi port is on:
@@ -39,3 +41,53 @@ sh -c 'sleep 5; chromium --kiosk --noerrdialogs --disable-infobars http://localh
 - sudo reboot
 
 should all work now
+
+## Change from the onboard chip to the ASUS USB-BT500
+
+Do these steps on a Pi that already has the setup above. Run the commands in the folder of this repository.
+
+1. Put the adapter in a USB port.
+2. Install the firmware for the adapter, and get the latest updates. On a Pi 5, old bootloaders can damage the firmware download to this type of adapter.
+   ```
+   sudo apt update && sudo apt full-upgrade
+   sudo apt install firmware-realtek
+   sudo rpi-eeprom-update -a
+   ```
+3. Copy the new files.
+   ```
+   sudo cp bg-processes/bt-adapter-setup.py bg-processes/bt-a2dp-fix.py /usr/local/bin/
+   sudo cp bg-processes/bt-agent.service bg-processes/bt-a2dp-fix.service /etc/systemd/system/
+   sudo cp bg-processes/main.conf /etc/bluetooth/main.conf
+   sudo systemctl daemon-reload
+   sudo systemctl enable bt-agent bt-a2dp-fix
+   ```
+4. Turn off the onboard chip, then restart. Wi-Fi continues to work.
+   ```
+   printf '\n[all]\ndtoverlay=disable-bt\n' | sudo tee -a /boot/firmware/config.txt
+   sudo reboot
+   ```
+5. Make sure that the Pi uses the adapter.
+   ```
+   lsusb | grep 0b05:190e
+   sudo dmesg | grep -i rtl
+   journalctl -b -u bt-agent
+   bluetoothctl show
+   ```
+   The bt-agent log must show `(USB)` and `broadcasts hi-fi-connect`. `bluetoothctl show` must show `Alias: hi-fi-connect`, `Powered: yes` and `Discoverable: yes`.
+6. On each phone, forget the old hi-fi-connect, then pair again. The USB adapter has a different address.
+7. On each phone, play music, disconnect, then connect again from the phone. The music must play each time.
+
+### If a phone connects but no music plays
+
+The Pi no longer disconnects and reconnects each phone. It does this only after the audio stream of that phone fails. To do it for all phones again:
+
+```
+echo BOUNCE_ALL=1 | sudo tee /etc/default/bt-a2dp-fix
+sudo systemctl restart bt-a2dp-fix
+```
+
+To turn it off again, use `BOUNCE_ALL=0`.
+
+### To use the onboard chip again
+
+Remove `dtoverlay=disable-bt` from `/boot/firmware/config.txt`, set `BOUNCE_ALL=1` as above, remove the adapter, and restart.

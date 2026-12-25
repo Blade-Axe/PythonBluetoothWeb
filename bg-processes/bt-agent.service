@@ -2,13 +2,15 @@
 Description=Bluetooth auto-pair agent
 After=bluetooth.service
 Requires=bluetooth.service
+StartLimitIntervalSec=0
 
 [Service]
-ExecStartPre=/usr/bin/bluetoothctl power on
-ExecStartPre=/usr/bin/bluetoothctl discoverable on
-ExecStartPre=/usr/bin/bluetoothctl pairable on
+ExecStartPre=-/usr/sbin/rfkill unblock bluetooth
+ExecStartPre=/usr/bin/python3 -u /usr/local/bin/bt-adapter-setup.py
 ExecStart=/usr/bin/bt-agent -c NoInputNoOutput
 Restart=always
+RestartSec=5
+TimeoutStartSec=180
 
 [Install]
 WantedBy=multi-user.target
