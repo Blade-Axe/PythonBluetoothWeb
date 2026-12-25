@@ -141,28 +141,29 @@ function draw() {
 }
 setInterval(draw, 250);
 
-// ---- Aurora background (WebGL2). Shader from React Bits "Aurora". ----
+// ---- Aurora background (WebGL2). Based on the React Bits "Aurora" shader. ----
+// The lower edge is the waveform of the music. New sound starts in the center and moves to the sides.
+// The shape changes only from left to right, so the vertex shader calculates it once for each
+// column. The work for each pixel is small, and the Pi can draw at the full screen rate.
 const COLORS = ["#d90368", "#ffbe0b", "#00b4d8"];  // used when there is no usable art
-const BLEND = 0.5, BASE_SPEED = 0.5, RES_SCALE = 0.5, FPS = 30;
+const BLEND = 0.5, RES_SCALE = 0.5;
+const COLS = 256;        // columns of the aurora. Must be even: the middle color is on a column edge.
+const WAVE_TIME = 1.8;   // seconds that the sound needs to move from the center to the side
+const WAVE_DEPTH = 0.8;  // how far loud music pulls the aurora down
+const DRIFT = 0.3;       // speed of the slow movement that is not from the music
 const COLOR_TIME = 0.8;  // seconds. A color change takes about 3 times this value.
 
 const VERT = `#version 300 es
-in vec2 position;
-void main() {
-  gl_Position = vec4(position, 0.0, 1.0);
-}`;
-
-  const FRAG = `#version 300 es
 precision highp float;
 
-uniform float uTime;
-uniform float uAmplitude;
-uniform vec3 uColorStops[3];
-uniform vec2 uResolution;
-uniform float uBlend;
-uniform float uPulse;
+in vec2 aPos;    // x: 0 to 1 from left to right, y: 0 or 1
+in vec2 aLevel;  // loudness and bass of the music at this column
 
-out vec4 fragColor;
+uniform float uTime;
+uniform vec3 uColorStops[3];
+
+out vec3 vColor;
+out float vIntensity;
 
 vec3 permute(vec3 x) {
   return mod(((x * 34.0) + 1.0) * x, 289.0);
@@ -208,46 +209,29 @@ float snoise(vec2 v){
   return 130.0 * dot(m, g);
 }
 
-struct ColorStop {
-  vec3 color;
-  float position;
-};
+void main() {
+  float x = aPos.x;
+  vColor = x < 0.5 ? mix(uColorStops[0], uColorStops[1], x * 2.0)
+                   : mix(uColorStops[1], uColorStops[2], x * 2.0 - 1.0);
+  float edge = exp(snoise(vec2(x * 2.0 + uTime * 0.1, uTime * 0.25)) * 0.3) + 0.1;
+  edge -= ${WAVE_DEPTH.toFixed(2)} * aLevel.x;           // loud: the aurora comes down
+  vIntensity = 0.6 * (aPos.y * 2.0 - edge + 0.2) * (1.0 + 0.35 * aLevel.y);  // bass: brighter
+  gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.0);
+}`;
 
-#define COLOR_RAMP(colors, factor, finalColor) {              \
-  int index = 0;                                            \
-  for (int i = 0; i < 2; i++) {                               \
-     ColorStop currentColor = colors[i];                    \
-     bool isInBetween = currentColor.position <= factor;    \
-     index = int(mix(float(index), float(i), float(isInBetween))); \
-  }                                                         \
-  ColorStop currentColor = colors[index];                   \
-  ColorStop nextColor = colors[index + 1];                  \
-  float range = nextColor.position - currentColor.position; \
-  float lerpFactor = (factor - currentColor.position) / range; \
-  finalColor = mix(currentColor.color, nextColor.color, lerpFactor); \
-}
+const FRAG = `#version 300 es
+precision highp float;
+
+in vec3 vColor;
+in float vIntensity;
+uniform float uBlend;
+out vec4 fragColor;
 
 void main() {
-  vec2 uv = gl_FragCoord.xy / uResolution;
-
-  ColorStop colors[3];
-  colors[0] = ColorStop(uColorStops[0], 0.0);
-  colors[1] = ColorStop(uColorStops[1], 0.5);
-  colors[2] = ColorStop(uColorStops[2], 1.0);
-
-  vec3 rampColor;
-  COLOR_RAMP(colors, uv.x, rampColor);
-
-  float height = snoise(vec2(uv.x * 2.0 + uTime * 0.1, uTime * 0.25)) * 0.5 * uAmplitude;
-  height = exp(height);
-  height = (uv.y * 2.0 - height + 0.2);
-  float intensity = 0.6 * height * (1.0 + 0.4 * uPulse);
-
-  float midPoint = 0.20;
-  float auroraAlpha = smoothstep(midPoint - uBlend * 0.5, midPoint + uBlend * 0.5, intensity);
-
-  vec3 auroraColor = intensity * rampColor;
-  fragColor = vec4(auroraColor * auroraAlpha, auroraAlpha);
+  float a = smoothstep(0.20 - uBlend * 0.5, 0.20 + uBlend * 0.5, vIntensity);
+  // Very small noise hides the color steps in the dark parts.
+  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+  fragColor = vec4(max(vIntensity * vColor * a + n / 255.0, 0.0), 1.0);
 }`;
 
 // ---- Colors from the album art ----
@@ -520,22 +504,66 @@ function barFrame(now) {
 }
 requestAnimationFrame(barFrame);
 
-// Music data. The Pi sends "level" events: l = loudness, b = bass, 0 to 1.
-const lv = { l: 0, b: 0, at: -1e9, seen: false };
+// ---- Music data ----
+// The Pi sends "level" events: lists of loudness (l) and bass (b), 0 to 1, 86 values each second.
+// The events do not arrive at equal intervals, so the page keeps a short buffer and reads it
+// at a constant speed. This keeps the movement smooth.
+const RATE = 22050 / 256;  // values each second. Same as rate / STEP in app.py.
+const SIZE = 1024;         // length of the buffers, a power of 2
+const LAG = 5;             // values that wait in the buffer, about 60 ms
+// Two filters. The short one is fast and shows new sound in the center. The long one makes
+// each beat soft and wide while it moves to the sides, where the delay is not visible.
+const gauss = (half, sigma) => {
+  const k = Array.from({ length: 2 * half + 1 }, (_, i) => Math.exp(-0.5 * ((i - half) / sigma) ** 2));
+  const sum = k.reduce((a, b) => a + b);
+  return { half, k: k.map(v => v / sum), out: [new Float32Array(SIZE), new Float32Array(SIZE)] };
+};
+const SHARP = gauss(7, 3.5), SOFT = gauss(24, 11), HALF = SHARP.half;
+const SOFT_FROM = SOFT.half - HALF, SOFT_FULL = 70;  // age (in values) where the change starts and ends
+const raw = [new Float32Array(SIZE), new Float32Array(SIZE)];  // loudness, bass
+let wr = SIZE;            // number of values written
+let head = SIZE - HALF - LAG;  // the value that the center of the screen shows now
 let peakL = 0.05, peakB = 0.05;  // slow auto gain: quiet and loud music both move
-function onLevel(l, b) {
-  peakL = Math.max(peakL * 0.997, l, 0.02);
-  peakB = Math.max(peakB * 0.997, b, 0.02);
-  lv.l = l < 0.003 ? 0 : Math.min(1, l / peakL);
-  lv.b = b < 0.003 ? 0 : Math.pow(Math.min(1, b / peakB), 1.6);
-  lv.at = performance.now();
-  lv.seen = true;
+let levelSeen = false;
+
+function writeLevel(l, b) {
+  [l, b].forEach((v, c) => {
+    const r = raw[c], prev = r[(wr - 1) & (SIZE - 1)];
+    r[wr & (SIZE - 1)] = Math.max(v, prev * 0.93);  // up at once, down in about 0.2 s
+    for (const f of [SHARP, SOFT]) {
+      let sum = 0;
+      for (let i = 0; i < f.k.length; i++) sum += f.k[i] * r[(wr - i) & (SIZE - 1)];
+      f.out[c][(wr - f.half) & (SIZE - 1)] = sum;
+    }
+  });
+  wr++;
 }
-function targets(now) {
-  if (now - lv.at < 600) return [lv.l, lv.b];
-  // No level data ever came: move at a medium level while a song plays.
-  if (!lv.seen && s.status === "playing") return [0.45, 0.3];
-  return [0, 0];
+function onLevel(ls, bs) {
+  levelSeen = true;
+  ls.forEach((l, i) => {
+    const b = bs[i];
+    peakL = Math.max(peakL * 0.99925, l, 0.02);
+    peakB = Math.max(peakB * 0.99925, b, 0.02);
+    writeLevel(l < 0.003 ? 0 : (l / peakL) ** 1.3, b < 0.003 ? 0 : (b / peakB) ** 1.3);
+  });
+}
+function moveHead(dt) {
+  const ahead = wr - HALF - LAG - head;  // more than 0: too many values wait
+  if (ahead > 40) head += ahead;         // the page was stopped for some time: go to the newest sound
+  else head += dt * RATE * (1 + Math.max(-0.1, Math.min(0.1, ahead * 0.01)));
+  // No data: the sound stopped. If data never came, use a medium level while a song plays.
+  const idle = !levelSeen && s.status === "playing" ? 0.35 : 0;
+  while (wr - HALF - 1 < head) writeLevel(idle, idle);
+}
+function read(buf, pos) {
+  const i = Math.floor(pos), a = buf[i & (SIZE - 1)];
+  return a + (buf[(i + 1) & (SIZE - 1)] - a) * (pos - i);
+}
+// Level of one channel (0: loudness, 1: bass) for sound that is `age` values old.
+function levelAt(c, age) {
+  const m = Math.min(1, Math.max(0, (age - SOFT_FROM) / (SOFT_FULL - SOFT_FROM)));
+  const pos = head - age, sharp = m < 1 ? read(SHARP.out[c], pos) : 0;
+  return m > 0 ? sharp + (read(SOFT.out[c], pos) - sharp) * m : sharp;
 }
 
 function startAurora(gl) {
@@ -554,18 +582,27 @@ function startAurora(gl) {
   gl.useProgram(prog);
 
   gl.bindVertexArray(gl.createVertexArray());
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, -1, 3, 3, -1]), gl.STATIC_DRAW);
-  const loc = gl.getAttribLocation(prog, "position");
-  gl.enableVertexAttribArray(loc);
-  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  gl.clearColor(0, 0, 0, 0);
+  const attrib = (name, data, usage) => {
+    const buf = gl.createBuffer(), loc = gl.getAttribLocation(prog, name);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  };
+  // A strip of columns. Each column edge has a bottom point and a top point.
+  const VERTS = 2 * (COLS + 1);
+  const pos = new Float32Array(VERTS * 2), level = new Float32Array(VERTS * 2);
+  const age = new Float32Array(COLS + 1);  // how old the sound is at each column edge, in values
+  for (let i = 0; i <= COLS; i++) {
+    pos.set([i / COLS, 0, i / COLS, 1], i * 4);
+    const d = Math.abs(i / COLS * 2 - 1), round = 0.2;   // round: no sharp point in the center
+    age[i] = WAVE_TIME * RATE * (Math.hypot(d, round) - round);
+  }
+  attrib("aPos", pos, gl.STATIC_DRAW);
+  attrib("aLevel", level, gl.DYNAMIC_DRAW);  // stays bound: frame() writes to it
 
   const u = name => gl.getUniformLocation(prog, name);
-  const [uTime, uAmp, uPulse, uRes] = [u("uTime"), u("uAmplitude"), u("uPulse"), u("uResolution")];
-  const uStops = u("uColorStops");
+  const uTime = u("uTime"), uStops = u("uColorStops");
   const cur = Float32Array.from(DEFAULT_STOPS);  // the colors that the aurora shows now
   gl.uniform1f(u("uBlend"), BLEND);
 
@@ -573,37 +610,35 @@ function startAurora(gl) {
     bg.width = Math.max(2, Math.round(innerWidth * RES_SCALE));
     bg.height = Math.max(2, Math.round(innerHeight * RES_SCALE));
     gl.viewport(0, 0, bg.width, bg.height);
-    gl.uniform2f(uRes, bg.width, bg.height);
   }
   addEventListener("resize", resize);
   resize();
 
-  let last = performance.now(), phase = 0, sl = 0, sb = 0;
+  let last = performance.now(), phase = 0;
   function frame(now) {
     requestAnimationFrame(frame);
-    if (now - last < 1000 / FPS - 2) return;
-    const dt = Math.min((now - last) / 1000, 0.1);
+    const dt = Math.min(Math.max(0, now - last) / 1000, 0.1);
     last = now;
-    const [tl, tb] = targets(now);
-    sl += (tl - sl) * (1 - Math.exp(-dt / (tl > sl ? 0.08 : 0.5)));  // fast up, slow down
-    sb += (tb - sb) * (1 - Math.exp(-dt / (tb > sb ? 0.05 : 0.3)));
+    moveHead(dt);
+    for (let i = 0; i <= COLS; i++) {
+      const j = i * 4;
+      level[j] = level[j + 2] = levelAt(0, age[i]);
+      level[j + 1] = level[j + 3] = levelAt(1, age[i]);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, level);
     const kc = 1 - Math.exp(-dt / COLOR_TIME);
     for (let i = 0; i < 9; i++) cur[i] += (tgt[i] - cur[i]) * kc;  // slow color change
     gl.uniform3fv(uStops, cur);
-    phase += dt * BASE_SPEED * (0.25 + 1.75 * sl);  // louder music: faster flow
-    if (phase > 20000) phase -= 20000;              // keep the float precision
+    phase = (phase + dt * DRIFT) % 20000;  // the limit keeps the float precision
     gl.uniform1f(uTime, phase);
-    gl.uniform1f(uAmp, 0.7 + 0.9 * sb);             // bass: taller waves
-    gl.uniform1f(uPulse, sb);                       // bass: brighter glow
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, VERTS);
   }
   requestAnimationFrame(frame);
 }
 
 const bg = $("bg");
 try {
-  const gl = bg.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false });
+  const gl = bg.getContext("webgl2", { alpha: false, antialias: false });
   if (!gl) throw new Error("WebGL2 is not available");
   startAurora(gl);
 } catch (err) {
