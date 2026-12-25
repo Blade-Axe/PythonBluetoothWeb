@@ -36,6 +36,7 @@ READY = re.compile(r"/org/bluez/hci\d+/dev_" + MAC + r"(/sep\d+)?/fd\d+: fd\(\d+
 STAMP = re.compile(r"^(\d+\.\d+)\s")
 
 known = set()      # devices that had a stream failure
+trusted = set()    # devices that this script made trusted
 last_connect = {}  # mac -> time when this script sent "connect"
 last_bounce = {}   # mac -> time when this script started a reconnect
 tries = {}         # mac -> (count, first_time)
@@ -86,6 +87,13 @@ def bt(*args):
     subprocess.run(["bluetoothctl", *args], capture_output=True, timeout=30)
 
 
+def trust(mac):
+    """BlueZ accepts a trusted device also when no pairing agent runs, as during a boot."""
+    if mac not in trusted:
+        trusted.add(mac)
+        bt("trust", mac)
+
+
 def reconnect(mac, why):
     log(f"{mac}: {why}, reconnect from the Pi")
     last_bounce[mac] = time.time()
@@ -131,8 +139,11 @@ def handle(line):
         failed(mac, stamp)
         return
     m = READY.search(line)
-    if m and m.group(2) is None:  # no "sepN": the remote device started the connection
-        mac = m.group(1).replace("_", ":")
+    if not m:
+        return
+    mac = m.group(1).replace("_", ":")
+    trust(mac)
+    if m.group(2) is None:  # no "sepN": the remote device started the connection
         if BOUNCE_ALL or mac in known:
             early(mac, stamp)
 
