@@ -6,6 +6,9 @@ from dbus_fast import BusType, Message, MessageType
 from dbus_fast.aio import MessageBus
 
 A2DP_SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"
+AVRCP_TARGET = "0000110c-0000-1000-8000-00805f9b34fb"  # the phone sends track details on this
+REPAIR_WAIT = 5   # seconds between checks for missing track details
+REPAIR_TRIES = 2  # repairs for one connection
 DEVICE = re.compile(r"(/org/bluez/hci\d+/dev_[0-9A-F]{2}(?:_[0-9A-F]{2}){5})")
 ITUNES = "https://itunes.apple.com/search"
 # /art may fetch pictures from these hosts only: Apple, Bandcamp, Cover Art Archive
@@ -54,6 +57,9 @@ devs = {}       # device path -> name, for connected audio devices
 players = {}    # player path -> track fields from player()
 hist = {}       # player path -> duration history, for the stale check
 active = None   # player path that the TV shows
+current = {}    # device path -> player path that the phone uses now
+repairs = {}    # device path -> task that runs repair()
+player_signals = 0  # number of player signals, so scan() can see that its data is old
 art_cache = {}  # image URL -> (content type, bytes)
 lookups = {}    # (artist, title) -> data from iTunes. {} means "not found"
 hints = {}      # (artist, title) -> album name from the phone
@@ -606,20 +612,80 @@ def update_player(path, props):
         want_lookup(key)
 
 
-def on_player(path, props):
+def in_use(path):
+    """False for a player that the phone replaced. BlueZ can leave its status on "playing"."""
+    cur = current.get(device_of(path))
+    return cur not in players or cur == path
+
+
+def choose_active():
     global active
+    usable = [p for p in players if in_use(p)]
+    playing = [p for p in usable if players[p].get("status") == "playing"]
+    if active not in usable or (active not in playing and playing):
+        active = playing[0] if playing else next(iter(usable), None)
+
+
+def on_player(path, props):
+    global active, player_signals
+    player_signals += 1
     update_player(path, props)
-    if players[path].get("status") == "playing" or active not in players:
+    if players[path].get("status") == "playing" and in_use(path):
         active = path
+    else:
+        choose_active()
+
+
+def on_control(path, props):
+    """The phone changed to a different player."""
+    global player_signals
+    if "Player" in props:
+        player_signals += 1
+        current[path] = props["Player"].value
+        choose_active()
+
+
+def details_missing(dev):
+    """True if BlueZ has no player for the device, or a player that plays with no title."""
+    mine = [f for p, f in players.items() if device_of(p) == dev and in_use(p)]
+    return not mine or any(f.get("status") == "playing" and not f.get("title") for f in mine)
+
+
+async def repair(bus, dev):
+    """Connect the track details channel (AVRCP) again if it gives nothing. Audio uses a
+    different channel (A2DP), so music can play while this one is missing."""
+    async def call(member):
+        reply = await bus.call(Message(
+            destination="org.bluez", path=dev, interface="org.bluez.Device1",
+            member=member, signature="s", body=[AVRCP_TARGET]))
+        failed = reply.message_type == MessageType.ERROR
+        print(f"{dev}: {member} AVRCP: {reply.body if failed else 'ok'}", flush=True)
+
+    tries = missing = 0
+    while tries < REPAIR_TRIES:
+        await asyncio.sleep(REPAIR_WAIT)
+        missing = missing + 1 if details_missing(dev) else 0
+        if missing < 2:  # a new connection or a new song can need some seconds
+            continue
+        print(f"{dev}: no track details, repair {tries + 1}", flush=True)
+        if tries:        # a simple connect did not help: close the channel first
+            await call("DisconnectProfile")
+            await asyncio.sleep(1)
+        await call("ConnectProfile")
+        tries, missing = tries + 1, 0
 
 
 async def scan(bus):
-    global adapter, active
-    reply = await bus.call(Message(
-        destination="org.bluez", path="/",
-        interface="org.freedesktop.DBus.ObjectManager",
-        member="GetManagedObjects"))
-    name, found, found_players = "", {}, {}
+    global adapter
+    for _ in range(5):
+        before = player_signals
+        reply = await bus.call(Message(
+            destination="org.bluez", path="/",
+            interface="org.freedesktop.DBus.ObjectManager",
+            member="GetManagedObjects"))
+        if before == player_signals:
+            break  # else a track signal came during the call: this data can be old
+    name, found, found_players, found_current, repairable = "", {}, {}, {}, set()
     for path, ifaces in reply.body[0].items():
         if "org.bluez.Adapter1" in ifaces:
             name = ifaces["org.bluez.Adapter1"]["Alias"].value
@@ -628,19 +694,28 @@ async def scan(bus):
             uuids = dev["UUIDs"].value if "UUIDs" in dev else []
             if A2DP_SOURCE in uuids:
                 found[path] = dev["Alias"].value
+                if AVRCP_TARGET in uuids:
+                    repairable.add(path)
+        control = ifaces.get("org.bluez.MediaControl1", {})
+        if "Player" in control:
+            found_current[path] = control["Player"].value
         if "org.bluez.MediaPlayer1" in ifaces:
             found_players[path] = ifaces["org.bluez.MediaPlayer1"]
     adapter = name
     devs.clear()
     devs.update(found)
+    current.clear()
+    current.update(found_current)
     players.clear()
     for path, props in found_players.items():
         update_player(path, props)
     for path in [p for p in hist if p not in players]:
         del hist[path]
-    playing = [p for p, f in players.items() if f.get("status") == "playing"]
-    if active not in players or (active not in playing and playing):
-        active = playing[0] if playing else next(iter(players), None)
+    choose_active()
+    for dev in [d for d in repairs if d not in devs]:
+        repairs.pop(dev).cancel()
+    for dev in repairable - repairs.keys():
+        repairs[dev] = asyncio.create_task(repair(bus, dev))
     render()
 
 
@@ -736,6 +811,9 @@ async def main():
             iface, changed, _ = msg.body
             if iface == "org.bluez.MediaPlayer1":
                 on_player(msg.path, changed)
+                render()
+            elif iface == "org.bluez.MediaControl1":
+                on_control(msg.path, changed)
                 render()
             elif iface == "org.bluez.Device1" and "Connected" in changed:
                 asyncio.create_task(scan(bus))
