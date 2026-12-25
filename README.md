@@ -88,6 +88,16 @@ sudo systemctl restart bt-a2dp-fix
 
 To turn it off again, use `BOUNCE_ALL=0`.
 
+### If a phone must pair again
+
+Select "Forget" for hi-fi-connect on the phone, then pair again. The Pi accepts the new pairing. If the fault occurs often, save the log of that time:
+
+```
+journalctl -b -u bluetooth -u bt-agent -u bt-a2dp-fix --no-pager > ~/bt-log.txt
+```
+
+`JustWorksRepairing = always` in `main.conf` lets a phone pair again without a question on the Pi. A person near the Pi can use this to replace the pairing of a phone. The Pi already accepts all phones that are near.
+
 ### To use the onboard chip again
 
 Remove `dtoverlay=disable-bt` from `/boot/firmware/config.txt`, set `BOUNCE_ALL=1` as above, remove the adapter, and restart.
