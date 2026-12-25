@@ -44,8 +44,9 @@ TAG_BRACKETS = re.compile(
 
 # Audio levels for the page background. parec records what the Pi sends to the amp.
 CAPTURE = ["parec", "--device=@DEFAULT_MONITOR@", "--format=s16le",
-           "--rate=22050", "--channels=1", "--latency-msec=40"]
-CHUNK = 2048  # bytes: 1024 samples, 46 ms
+           "--rate=22050", "--channels=1", "--latency-msec=20"]
+CHUNK = 1024  # bytes: 512 samples, 23 ms
+STEP = 256    # samples for one level: 86 levels each second. index.html uses this rate too.
 MAX_MS = 36_000_000  # 10 hours. A bigger value means "unknown" (AVRCP uses 0xFFFFFFFF)
 IDLE = dict(name="", connected=False, device="", status="stopped",
             title="", artist="", album="", duration=0, position=0,
@@ -720,16 +721,21 @@ async def scan(bus):
 
 
 def levels(chunk, y):
-    """Return (loudness, bass, filter state) for one chunk. Values are 0 to 1."""
+    """Return (loudness list, bass list, filter state) for one chunk. Values are 0 to 1."""
     s = array.array("h")
     s.frombytes(chunk)
-    total = bass = 0.0
-    for x in s:
-        y += 0.0625 * (x - y)  # low-pass filter, about 230 Hz
-        total += x * x
-        bass += y * y
-    n = len(s)
-    return (total / n) ** 0.5 / 32768, (bass / n) ** 0.5 / 32768, y
+    loud, bass = [], []
+    for i in range(0, len(s), STEP):
+        part = s[i:i + STEP]
+        total = low = 0.0
+        for x in part:
+            y += 0.0625 * (x - y)  # low-pass filter, about 230 Hz
+            total += x * x
+            low += y * y
+        n = len(part)
+        loud.append(round((total / n) ** 0.5 / 32768, 4))
+        bass.append(round((low / n) ** 0.5 / 32768, 4))
+    return loud, bass, y
 
 
 async def capture():
@@ -747,7 +753,7 @@ async def capture():
                 chunk = await proc.stdout.readexactly(CHUNK)
                 if clients:
                     loud, bass, y = levels(chunk, y)
-                    push("level", dict(l=round(loud, 4), b=round(bass, 4)))
+                    push("level", dict(l=loud, b=bass))
         except asyncio.IncompleteReadError:
             pass
         finally:
