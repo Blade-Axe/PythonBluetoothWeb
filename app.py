@@ -9,6 +9,7 @@ A2DP_SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"
 AVRCP_TARGET = "0000110c-0000-1000-8000-00805f9b34fb"  # the phone sends track details on this
 REPAIR_WAIT = 5   # seconds between checks for missing track details
 REPAIR_TRIES = 2  # repairs for one connection
+JITTER = 1500  # ms. A smaller position change during a song is a delay or rounding, not a seek
 DEVICE = re.compile(r"(/org/bluez/hci\d+/dev_[0-9A-F]{2}(?:_[0-9A-F]{2}){5})")
 ITUNES = "https://itunes.apple.com/search"
 # /art may fetch pictures from these hosts only: Apple, Bandcamp, Cover Art Archive
@@ -46,7 +47,6 @@ TAG_BRACKETS = re.compile(
 CAPTURE = ["parec", "--device=@DEFAULT_MONITOR@", "--format=s16le",
            "--rate=22050", "--channels=1", "--latency-msec=40"]
 CHUNK = 2048  # bytes: 1024 samples, 46 ms
-JITTER = 1500  # ms. A smaller position change during a song is a delay or rounding, not a seek
 MAX_MS = 36_000_000  # 10 hours. A bigger value means "unknown" (AVRCP uses 0xFFFFFFFF)
 IDLE = dict(name="", connected=False, device="", status="stopped",
             title="", artist="", album="", duration=0, position=0,
