@@ -758,7 +758,7 @@ async def capture():
                 chunk = await proc.stdout.readexactly(CHUNK)
                 if clients:
                     loud, bass, y = levels(chunk, y)
-                    push("level", dict(l=loud, b=bass))
+                    push("levels", dict(l=loud, b=bass))
         except asyncio.IncompleteReadError:
             pass
         finally:
@@ -788,7 +788,9 @@ async def art_proxy(request):
 
 
 async def index(request):
-    return web.FileResponse(Path(__file__).parent / "index.html")
+    # no-cache: without it, the browser can show an old page after an update
+    return web.FileResponse(Path(__file__).parent / "index.html",
+                            headers={"Cache-Control": "no-cache"})
 
 
 async def events(request):
