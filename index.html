@@ -27,11 +27,17 @@ footer{ position: fixed; left: 0; bottom: 0; width: 100%; color: #404040; text-a
   font-weight: 600;
   opacity: .65;
   text-shadow: 0 0 1vh rgba(0, 0, 0, .8);
-  font-variant-numeric: tabular-nums;
+  text-align: right;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;  /* all digits have the same width: the text does not shift */
 }
+#date{ font-size: 2.5vh; }
 </style>
 <canvas id="bg"></canvas>
-<div id="clock"></div>
+<div id="clock">
+  <div id="time"></div>
+  <div id="date"></div>
+</div>
 <main>
   <div id="frame">
     <!-- Material Symbols Outlined "album", 24px, weight 400, fill 0 -->
@@ -51,13 +57,20 @@ footer{ position: fixed; left: 0; bottom: 0; width: 100%; color: #404040; text-a
   </footer>
 </main>
 <script>
-const clockEl = document.getElementById('clock');
+const timeEl = document.getElementById('time');
+const dateEl = document.getElementById('date');
 
 function updateClock() {
-  clockEl.textContent = new Date().toLocaleTimeString(['en-GB'], {
+  const now = new Date();
+  timeEl.textContent = now.toLocaleTimeString(['en-GB'], {
     hour12: false,
     hour: '2-digit',
     minute: '2-digit'
+  });
+  dateEl.textContent = now.toLocaleDateString(['en-GB'], {
+    weekday: 'long',
+    day: '2-digit',
+    month: 'long'
   });
 }
 
@@ -444,7 +457,6 @@ function useDefaultColors() {
 // ---- Progress bar: Material 3 wavy progress indicator ----
 // Sizes are in vh. The canvas is 3vh high.
 const BAR = { stroke: 1.1, amp: 0.8, wave: 8, speed: 0.6, gap: 0.8, dot: 0.3 };
-const BAR_FPS = 30;
 const pbar = $("progress"), pctx = pbar.getContext("2d");
 const barCur = Float32Array.from([1, 1, 1]);  // the bar color that is on the screen now
 let barPhase = 0, barAmp = 0, barLast = 0;
@@ -457,7 +469,6 @@ new ResizeObserver(sizeBar).observe(pbar);
 
 function barFrame(now) {
   requestAnimationFrame(barFrame);
-  if (now - barLast < 1000 / BAR_FPS - 2) return;
   const dt = Math.min((now - barLast) / 1000, 0.1);
   barLast = now;
   const kc = 1 - Math.exp(-dt / COLOR_TIME);
