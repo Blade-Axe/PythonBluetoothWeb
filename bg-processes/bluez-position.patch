@@ -1,0 +1,128 @@
+diff --git a/profiles/audio/avrcp.c b/profiles/audio/avrcp.c
+index 8d1e03b..1103bac 100644
+--- a/profiles/audio/avrcp.c
++++ b/profiles/audio/avrcp.c
+@@ -279,6 +279,8 @@ struct avrcp {
+ 	unsigned int control_id;
+ 	unsigned int browsing_id;
+ 	unsigned int browsing_timer;
++	unsigned int position_timer;
++	bool pos_changed_supported;
+ 	uint16_t supported_events;
+ 	uint16_t registered_events;
+ 	uint8_t transaction;
+@@ -2251,14 +2253,60 @@ static const char *status_to_string(uint8_t status)
+ 	}
+ }
+ 
++static void avrcp_get_play_status(struct avrcp *session);
++
++static void avrcp_stop_pos_polling(struct avrcp *session)
++{
++	if (session->position_timer == 0)
++		return;
++
++	timeout_remove(session->position_timer);
++	session->position_timer = 0;
++}
++
++static bool avrcp_poll_play_status(gpointer user_data)
++{
++	struct avrcp *session = user_data;
++
++	if (!session->controller || !session->controller->player) {
++		session->position_timer = 0;
++		return FALSE;
++	}
++
++	avrcp_get_play_status(session);
++
++	return TRUE;
++}
++
++/*
++ * Ask for the position once a second during playback if the remote does not
++ * support AVRCP_EVENT_PLAYBACK_POS_CHANGED. An iPhone does not support it, so
++ * without this a move of the playhead is not seen until the next pause.
++ */
++static void avrcp_update_pos_polling(struct avrcp *session, uint8_t status)
++{
++	if (session->pos_changed_supported ||
++					status != AVRCP_PLAY_STATUS_PLAYING) {
++		avrcp_stop_pos_polling(session);
++		return;
++	}
++
++	if (session->position_timer > 0)
++		return;
++
++	info("AVRCP: no position events from the remote, poll the position");
++	session->position_timer = timeout_add_seconds(1,
++						avrcp_poll_play_status,
++						session, NULL);
++}
++
+ static gboolean avrcp_get_play_status_rsp(struct avctp *conn, uint8_t code,
+ 					uint8_t subunit, uint8_t transaction,
+ 					uint8_t *operands, size_t operand_count,
+ 					void *user_data)
+ {
+ 	struct avrcp *session = user_data;
+-	struct avrcp_player *player = session->controller->player;
+-	struct media_player *mp = player->user_data;
++	struct media_player *mp;
+ 	struct avrcp_header *pdu = (void *) operands;
+ 	uint32_t duration;
+ 	uint32_t position;
+@@ -2268,6 +2316,11 @@ static gboolean avrcp_get_play_status_rsp(struct avctp *conn, uint8_t code,
+ 					be16_to_cpu(pdu->params_len) != 9)
+ 		return FALSE;
+ 
++	if (!session->controller || !session->controller->player)
++		return FALSE;
++
++	mp = session->controller->player->user_data;
++
+ 	duration = get_be32(pdu->params);
+ 	media_player_set_duration(mp, duration);
+ 
+@@ -2277,6 +2330,8 @@ static gboolean avrcp_get_play_status_rsp(struct avctp *conn, uint8_t code,
+ 	status = get_u8(pdu->params + 8);
+ 	media_player_set_status(mp, status_to_string(status));
+ 
++	avrcp_update_pos_polling(session, status);
++
+ 	return FALSE;
+ }
+ 
+@@ -4081,6 +4136,11 @@ static gboolean avrcp_get_capabilities_resp(struct avctp *conn, uint8_t code,
+ 		}
+ 	}
+ 
++	session->pos_changed_supported =
++			!!(events & (1 << AVRCP_EVENT_PLAYBACK_POS_CHANGED));
++	if (session->pos_changed_supported)
++		avrcp_stop_pos_polling(session);
++
+ 	if (!session->controller || !session->controller->player)
+ 		return FALSE;
+ 
+@@ -4093,7 +4153,8 @@ static gboolean avrcp_get_capabilities_resp(struct avctp *conn, uint8_t code,
+ 			!(events & (1 << AVRCP_EVENT_SETTINGS_CHANGED)))
+ 		avrcp_list_player_attributes(session);
+ 
+-	if (!(events & (1 << AVRCP_EVENT_STATUS_CHANGED)))
++	if (!(events & (1 << AVRCP_EVENT_STATUS_CHANGED)) ||
++					!session->pos_changed_supported)
+ 		avrcp_get_play_status(session);
+ 
+ 	if (!(events & (1 << AVRCP_EVENT_STATUS_CHANGED)))
+@@ -4404,6 +4465,8 @@ static void session_destroy(struct avrcp *session, int err)
+ 	if (session->browsing_timer > 0)
+ 		timeout_remove(session->browsing_timer);
+ 
++	avrcp_stop_pos_polling(session);
++
+ 	if (session->controller != NULL)
+ 		controller_destroy(session);
+ 

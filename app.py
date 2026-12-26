@@ -46,6 +46,7 @@ TAG_BRACKETS = re.compile(
 CAPTURE = ["parec", "--device=@DEFAULT_MONITOR@", "--format=s16le",
            "--rate=22050", "--channels=1", "--latency-msec=40"]
 CHUNK = 2048  # bytes: 1024 samples, 46 ms
+JITTER = 1500  # ms. A smaller position change during a song is a delay or rounding, not a seek
 MAX_MS = 36_000_000  # 10 hours. A bigger value means "unknown" (AVRCP uses 0xFFFFFFFF)
 IDLE = dict(name="", connected=False, device="", status="stopped",
             title="", artist="", album="", duration=0, position=0,
@@ -595,6 +596,10 @@ def update_player(path, props):
     # Save the live position before the status changes: a pause stops the count here
     f["position"], f["at"] = live_position(f), time.monotonic()
     new = player(props)
+    # The position comes once a second from an iPhone. Do not let small errors move the bar.
+    if set(new) == {"position"} and f.get("status") == "playing" \
+            and abs(new["position"] - f["position"]) < JITTER:
+        return
     f.update(new)
     if "Track" in props:
         key = track_key(f)
