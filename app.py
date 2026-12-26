@@ -9,6 +9,7 @@ A2DP_SOURCE = "0000110a-0000-1000-8000-00805f9b34fb"
 AVRCP_TARGET = "0000110c-0000-1000-8000-00805f9b34fb"  # the phone sends track details on this
 REPAIR_WAIT = 5   # seconds between checks for missing track details
 REPAIR_TRIES = 2  # repairs for one connection
+JITTER = 1500  # ms. A smaller position change during a song is a delay or rounding, not a seek
 DEVICE = re.compile(r"(/org/bluez/hci\d+/dev_[0-9A-F]{2}(?:_[0-9A-F]{2}){5})")
 ITUNES = "https://itunes.apple.com/search"
 # /art may fetch pictures from these hosts only: Apple, Bandcamp, Cover Art Archive
@@ -596,6 +597,10 @@ def update_player(path, props):
     # Save the live position before the status changes: a pause stops the count here
     f["position"], f["at"] = live_position(f), time.monotonic()
     new = player(props)
+    # The position comes once a second from an iPhone. Do not let small errors move the bar.
+    if set(new) == {"position"} and f.get("status") == "playing" \
+            and abs(new["position"] - f["position"]) < JITTER:
+        return
     f.update(new)
     if "Track" in props:
         key = track_key(f)

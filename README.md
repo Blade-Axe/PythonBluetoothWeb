@@ -42,6 +42,19 @@ sh -c 'sleep 5; chromium --kiosk --noerrdialogs --disable-infobars http://localh
 
 should all work now
 
+## If the position does not follow an iPhone or iPad
+
+An Apple device does not tell the Pi when you move the playhead, and BlueZ 5.82 does not ask for the position during a song. This script builds a BlueZ program that asks once a second. It needs an internet connection, and the build can take some minutes. The music stops when the Bluetooth service restarts.
+
+```
+bash bg-processes/install-bluez-position.sh
+sudo reboot
+```
+
+To see that it works, play music on the Apple device, then run `journalctl -b -u bluetooth | grep "poll the position"`.
+
+To use the original program again, run `bash bg-processes/install-bluez-position.sh --remove`, then `sudo reboot`. Do this also when Raspberry Pi OS gets a BlueZ version later than 5.82: this script keeps the Pi on the 5.82 program until you remove it.
+
 ## Change from the onboard chip to the ASUS USB-BT500
 
 Do these steps on a Pi that already has the setup above. Run the commands in the folder of this repository.
